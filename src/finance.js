@@ -20,6 +20,29 @@ const CATALOG = [
   { id: "paylater-1", kind: "paylater", name: "ChainlyPayLater — bayar 1 bulan 0%", price: 0, tenorOptions: [1, 3, 6, 12] },
 ];
 
+const MIN_PROFILE_INCOME = 2_000_000;
+/** Profile-first onboarding: no limit until application approved.
+ *  Loans limit = min(Rp50jt, 5x income), PayLater = min(Rp10jt, 1x income),
+ *  rounded down to nearest Rp500rb. Income < Rp2jt -> rejected. */
+function profileLimits(income) {
+  const round500k = (v) => Math.floor(v / 500_000) * 500_000;
+  return { loans: Math.min(LIMITS.loan, round500k(income * 5)),
+           paylater: Math.min(LIMITS.paylater, round500k(income)) };
+}
+function scoreProfile({ name, job, income, city } = {}) {
+  income = Math.round(Number(income) || 0);
+  const reasons = [];
+  if (!name || String(name).trim().length < 2) reasons.push("nama wajib diisi");
+  if (!job || String(job).trim().length < 2) reasons.push("pekerjaan wajib diisi");
+  if (!city || String(city).trim().length < 2) reasons.push("kota domisili wajib diisi");
+  if (income < MIN_PROFILE_INCOME)
+    reasons.push("penghasilan di bawah Rp2.000.000/bulan — limit belum bisa diberikan");
+  const approved = reasons.length === 0;
+  return { approved, reasons, income,
+    limits: approved ? profileLimits(income) : { loans: 0, paylater: 0 },
+    creditScore: approved ? Math.min(780, 650 + Math.round(income / 1_000_000) * 8) : 0 };
+}
+
 function fail(msg, code = 400) { const e = new Error(msg); e.status = code; throw e; }
 function posInt(v, name) {
   const n = Math.round(Number(v));
@@ -111,5 +134,6 @@ function settlementQuote(unpaidRows) {
 }
 
 module.exports = { RATES, PAYLATER_RATE, LIMITS, MAX_DTI, SETTLE_PENALTY, CATALOG,
+                   MIN_PROFILE_INCOME, profileLimits, scoreProfile,
                    annuity, buildSchedule, simulateLoan, scoreLoan, quotePaylater,
                    settlementQuote, fail };

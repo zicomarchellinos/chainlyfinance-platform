@@ -24,11 +24,15 @@ npm test    # node --test tests/*.test.js
 npm start   # http://localhost:4184  (PORT=xxxx untuk ganti)
 ```
 
-Database default in-memory dan di-seed ulang tiap start. Untuk persisten:
+Database default in-memory. Untuk persisten:
 `CHAINLYFINANCE_DB=./chainlyfinance.db npm start`.
 
-Login demo: `chainly@chainly.id` / `chainly-demo` — saldo ChainlyBank Rp5.000.000,
-1 kredit motor aktif (3 cicilan terbayar), 1 pesanan PayLater aktif.
+Login demo: `chainly@chainly.id` / `chainly-demo` — profil baru mulai **bersih**:
+tanpa saldo, pinjaman, tagihan, atau limit contoh. **Ajukan profil dulu**
+(`POST /api/profile/apply`); setelah disetujui limit baru muncul:
+ChainlyLoans maks 5× penghasilan (maks Rp50 jt), PayLater maks 1× penghasilan
+(maks Rp10 jt), dibulatkan ke bawah per Rp500 rb. Penghasilan < Rp2 jt/bulan
+ditolak. Loans/PayLater terblokir (403) sebelum profil disetujui.
 
 ## Produk & bunga
 
@@ -37,8 +41,8 @@ Login demo: `chainly@chainly.id` / `chainly-demo` — saldo ChainlyBank Rp5.000.
 | Kredit motor | 1,49%/bulan | pinjaman maks. Rp50.000.000 |
 | Kredit elektronik | 1,99%/bulan | pinjaman maks. Rp50.000.000 |
 | Pinjaman tunai | 2,49%/bulan | pinjaman maks. Rp50.000.000 |
-| ChainlyPayLater 1 bulan | 0% | limit Rp10.000.000 |
-| ChainlyPayLater 3/6/12 bulan | 1,5%/bulan | limit Rp10.000.000 |
+| ChainlyPayLater 1 bulan | 0% | limit dari profil (maks Rp10.000.000) |
+| ChainlyPayLater 3/6/12 bulan | 1,5%/bulan | limit dari profil (maks Rp10.000.000) |
 
 Cicilan anuitas: `bulanan = P·r / (1 − (1+r)^−n)`. Persetujuan pinjaman memakai
 **DTI ≤ 40%** — (total cicilan aktif + cicilan baru) / penghasilan.
@@ -53,7 +57,9 @@ Semua endpoint selain health/catalog/login/simulate butuh header
 |---|---|---|
 | GET | `/api/health` | status layanan |
 | POST | `/api/auth/login` | `{email,password}` → `{token,user}` (demo ChainlySSO) |
-| GET | `/api/me` | profil + saldo & ref rekening ChainlyBank |
+| GET | `/api/me` | user + status profil finance |
+| GET | `/api/profile` | status pengajuan profil & limit (0 sebelum disetujui) |
+| POST | `/api/profile/apply` | `{name,job,income,city}` → 201 disetujui + limit / 422 ditolak |
 | GET | `/api/catalog` | katalog motor/elektronik/tunai/paylater + bunga & limit |
 | POST | `/api/loans/simulate` | `{kind,price,dp,tenor}` → pokok, cicilan, total, jadwal |
 | POST | `/api/loans/apply` | `{kind,item,price,dp,tenor,income,job}` → 201 disetujui (+pencairan) / 422 ditolak (alasan DTI dll.) |
@@ -85,7 +91,7 @@ curl -s localhost:4184/api/bills -H "authorization: Bearer $TOKEN"
 server.js        HTTP server (node:http), tabel rute gaya Express
 src/finance.js   logika murni: anuitas, simulasi, scoring DTI, PayLater, pelunasan
 src/db.js        node:sqlite: users, loans, installments, disbursements,
-                 paylater_orders/installments, notifications + seed demo
+                 paylater_orders/installments, finance_profiles, notifications (tanpa seed pinjaman/limit)
 public/          landing page sederhana → demo live
 tests/           node --test (matematika, API end-to-end, atomisitas pembayaran)
 ```

@@ -58,3 +58,16 @@ test("settlement quote: remaining principal + 1% penalty, interest waived", () =
   assert.equal(q.total, 8_181_000);
   assert.equal(q.waivedInterest, 140_000);
 });
+
+test("profile-first: no limit before approval, formula after", () => {
+  assert.deepEqual(F.profileLimits(7_000_000), { loans: 35_000_000, paylater: 7_000_000 });
+  assert.deepEqual(F.profileLimits(20_000_000), { loans: 50_000_000, paylater: 10_000_000 });
+  assert.deepEqual(F.profileLimits(3_700_000), { loans: 18_500_000, paylater: 3_500_000 });
+  const low = F.scoreProfile({ name: "Budi Demo", job: "Freelancer", income: 1_500_000, city: "Bekasi" });
+  assert.equal(low.approved, false);
+  assert.deepEqual(low.limits, { loans: 0, paylater: 0 });
+  const ok = F.scoreProfile({ name: "Budi Demo", job: "Karyawan swasta", income: 7_000_000, city: "Bekasi" });
+  assert.equal(ok.approved, true);
+  assert.equal(ok.limits.loans, 35_000_000);
+  assert.ok(ok.creditScore > 0);
+});

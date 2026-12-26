@@ -35,6 +35,12 @@ function createDb(path = process.env.CHAINLYFINANCE_DB || ":memory:") {
       id TEXT PRIMARY KEY, order_id TEXT, no INTEGER, due_date TEXT,
       amount INTEGER, principal INTEGER, interest INTEGER,
       status TEXT DEFAULT 'unpaid', paid_at TEXT);
+    CREATE TABLE IF NOT EXISTS finance_profiles(
+      user_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'none',
+      applied_at TEXT, approved_at TEXT, name TEXT, job TEXT, income INTEGER,
+      city TEXT, loans_limit INTEGER NOT NULL DEFAULT 0,
+      paylater_limit INTEGER NOT NULL DEFAULT 0,
+      credit_score INTEGER NOT NULL DEFAULT 0, reason TEXT);
     CREATE TABLE IF NOT EXISTS notifications(
       id TEXT PRIMARY KEY, user_id TEXT, title TEXT, body TEXT,
       read INTEGER DEFAULT 0, created_at TEXT);
@@ -48,19 +54,12 @@ function createDb(path = process.env.CHAINLYFINANCE_DB || ":memory:") {
   function seed() {
     if (db.prepare("SELECT id FROM users WHERE email=?").get(DEMO_EMAIL)) return;
     const uid = "USR-DEMO";
+    // Profil baru mulai bersih: tanpa saldo, pinjaman, tagihan, atau limit contoh.
+    // Limit baru muncul setelah pengajuan profil disetujui (applyProfile).
     db.prepare("INSERT INTO users VALUES(?,?,?,?,?,?,?)").run(uid, DEMO_EMAIL, hash(DEMO_PASSWORD),
-      "Pengguna Demo Chainly", "CB-8808001234", 5_000_000, F.LIMITS.paylater);
-    // 1 active motor loan, first 3 installments already paid
-    const sim = F.simulateLoan({ kind: "motor", price: 18_500_000, dp: 3_500_000, tenor: 24 });
-    const loanId = insertLoan(uid, { kind: "motor", item: "Motor Matic 110cc", ...sim, score: 742, dti: 0.21 });
-    db.prepare("UPDATE installments SET status='paid', paid_at=? WHERE loan_id=? AND no<=3").run(now(), loanId);
-    // 1 paylater order, first installment paid
-    const q = F.quotePaylater({ items: [{ name: "Headphone Nirkabel", price: 1_200_000, qty: 1 }], tenor: 3 });
-    const oid = insertPaylater(uid, q);
-    db.prepare("UPDATE paylater_installments SET status='paid', paid_at=? WHERE order_id=? AND no=1").run(now(), oid);
+      "Pengguna Demo Chainly", "CB-8808001234", 0, 0);
     notify(uid, "Selamat datang di ChainlyFinance",
-      "ChainlyLoans terhubung ke ChainlyBank, ChainlyPayLater terhubung ke ChainlyMarketplace. Demo fiktif.");
-    notify(uid, "Tagihan terdekat", "Cicilan motor dan PayLater berikutnya ada di menu Tagihan.");
+      "Profil baru belum punya limit. Ajukan profil dulu; setelah disetujui limit ChainlyLoans & ChainlyPayLater baru muncul. Demo fiktif.");
   }
 
   function insertLoan(uid, s) {
@@ -111,8 +110,50 @@ function createDb(path = process.env.CHAINLYFINANCE_DB || ":memory:") {
     return a + b;
   }
 
+  function getProfile(uid) {
+    const r = db.prepare("SELECT * FROM finance_profiles WHERE user_id=?").get(uid);
+    if (!r) return { status: "none", appliedAt: null, approvedAt: null,
+      limits: { loans: 0, paylater: 0 }, creditScore: 0, reason: null };
+    return { status: r.status, appliedAt: r.applied_at, approvedAt: r.approved_at,
+      name: r.name, job: r.job, income: r.income, city: r.city,
+      limits: { loans: r.loans_limit, paylater: r.paylater_limit },
+      creditScore: r.credit_score, reason: r.reason };
+  }
+  function applyProfile(uid, input = {}) {
+    const verdict = F.scoreProfile(input);
+    const at = now();
+    db.prepare(`INSERT INTO finance_profiles VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id) DO UPDATE SET status=excluded.status,
+        applied_at=excluded.applied_at, approved_at=excluded.approved_at,
+        name=excluded.name, job=excluded.job, income=excluded.income,
+        city=excluded.city, loans_limit=excluded.loans_limit,
+        paylater_limit=excluded.paylater_limit,
+        credit_score=excluded.credit_score, reason=excluded.reason`)
+      .run(uid, verdict.approved ? "approved" : "rejected", at,
+        verdict.approved ? at : null, String(input.name || ""), String(input.job || ""),
+        verdict.income, String(input.city || ""), verdict.limits.loans,
+        verdict.limits.paylater, verdict.creditScore,
+        verdict.reasons.join("; ") || null);
+    db.prepare("UPDATE users SET paylater_limit=? WHERE id=?")
+      .run(verdict.limits.paylater, uid);
+    notify(uid, verdict.approved ? "Profil disetujui — limit aktif" : "Pengajuan profil belum disetujui",
+      verdict.approved
+        ? `Limit ChainlyLoans Rp${verdict.limits.loans.toLocaleString("id-ID")} & PayLater Rp${verdict.limits.paylater.toLocaleString("id-ID")} (demo).`
+        : verdict.reasons.join("; "));
+    return { ...verdict, profile: getProfile(uid) };
+  }
+  function requireApprovedProfile(uid) {
+    const profile = getProfile(uid);
+    if (profile.status !== "approved")
+      F.fail("ajukan profil ChainlyFinance dulu — limit muncul setelah disetujui", 403);
+    return profile;
+  }
+
   function applyLoan(uid, input) {
+    const profile = requireApprovedProfile(uid);
     const sim = F.simulateLoan(input);
+    if (sim.principal > profile.limits.loans)
+      F.fail(`pokok melebihi limit ChainlyLoans Rp${profile.limits.loans.toLocaleString("id-ID")}`, 402);
     const verdict = F.scoreLoan({ income: input.income, job: input.job,
       monthly: sim.monthly, existingMonthly: existingMonthly(uid) });
     if (!verdict.approved) return { approved: false, ...verdict, simulation: sim };
@@ -175,13 +216,14 @@ function createDb(path = process.env.CHAINLYFINANCE_DB || ":memory:") {
   }
 
   function paylaterState(uid) {
-    const user = getUser(uid);
+    const user = { paylaterLimit: getProfile(uid).limits.paylater };
     const used = db.prepare(`SELECT COALESCE(SUM(pi.principal),0) s FROM paylater_installments pi
       JOIN paylater_orders po ON po.id=pi.order_id
       WHERE po.user_id=? AND pi.status='unpaid'`).get(uid).s;
     return { limit: user.paylaterLimit, used, available: user.paylaterLimit - used };
   }
   function checkoutPaylater(uid, input) {
+    requireApprovedProfile(uid);
     const q = F.quotePaylater(input);
     const state = paylaterState(uid);
     if (q.total > state.available)
@@ -221,14 +263,19 @@ function createDb(path = process.env.CHAINLYFINANCE_DB || ":memory:") {
     const paid = db.prepare(`SELECT (SELECT COUNT(*) FROM installments i JOIN loans l ON l.id=i.loan_id WHERE l.user_id=? AND i.status='paid')
       + (SELECT COUNT(*) FROM paylater_installments pi JOIN paylater_orders po ON po.id=pi.order_id WHERE po.user_id=? AND pi.status='paid') c`).get(uid, uid).c;
     const active = db.prepare("SELECT COUNT(*) c FROM loans WHERE user_id=? AND status='active'").get(uid).c;
-    const score = Math.max(300, Math.min(850, 680 + paid * 8 - active * 10));
+    const profile = getProfile(uid);
+    if (profile.status !== "approved")
+      return { score: 0, grade: "Belum mengajukan", paidInstallments: paid,
+               activeLoans: active, profile, paylater: paylaterState(uid),
+               note: "Skor & limit muncul setelah pengajuan profil disetujui. Skor demo fiktif, bukan SLIK OJK." };
+    const score = Math.max(300, Math.min(850, profile.creditScore + paid * 5 - active * 5));
     const grade = score >= 750 ? "Sangat Baik" : score >= 680 ? "Baik" : score >= 600 ? "Cukup" : "Perlu Perhatian";
     return { score, grade, paidInstallments: paid, activeLoans: active,
              paylater: paylaterState(uid), note: "Skor demo fiktif, bukan SLIK OJK." };
   }
 
   seed();
-  return { db, login, getUser, applyLoan, listLoans, getLoan,
+  return { db, login, getUser, getProfile, applyProfile, applyLoan, listLoans, getLoan,
     payLoan: (uid, loanId, amount) => payNext(uid, "installments", "loan_id", "loans", loanId, amount),
     settleLoan, paylaterState, checkoutPaylater, listPaylater,
     payPaylater: (uid, oid, amount) => payNext(uid, "paylater_installments", "order_id", "paylater_orders", oid, amount),

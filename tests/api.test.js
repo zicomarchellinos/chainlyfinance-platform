@@ -18,7 +18,7 @@ async function call(method, path, body, auth = true) {
   return { status: res.status, data: await res.json() };
 }
 
-test("login demo + /api/me seeded (bank balance 5jt)", async () => {
+test("login demo + profil baru bersih: tanpa saldo/limit/pinjaman contoh", async () => {
   const bad = await call("POST", "/api/auth/login",
     { email: "chainly@chainly.id", password: "salah" }, false);
   assert.equal(bad.status, 401);
@@ -27,27 +27,40 @@ test("login demo + /api/me seeded (bank balance 5jt)", async () => {
   assert.equal(ok.status, 200);
   token = ok.data.token; assert.ok(token);
   const me = await call("GET", "/api/me");
-  assert.equal(me.data.user.bankBalance, 5_000_000);
+  assert.equal(me.data.user.bankBalance, 0);
+  assert.equal(me.data.profile.status, "none");
+  assert.deepEqual(me.data.profile.limits, { loans: 0, paylater: 0 });
   assert.match(me.data.user.bankAccountRef, /^CB-/);
   const noAuth = await fetch(base + "/api/me");
   assert.equal(noAuth.status, 401);
 });
 
-test("catalog + simulate + seeded loan/paylater/bills", async () => {
+test("catalog + simulate; loans/paylater terblokir sebelum profil disetujui, lalu ajukan profil", async () => {
   const cat = await call("GET", "/api/catalog", null, false);
   assert.ok(cat.data.catalog.some((c) => c.kind === "motor"));
   assert.ok(cat.data.catalog.some((c) => c.kind === "paylater"));
   const sim = await call("POST", "/api/loans/simulate",
     { kind: "motor", price: 18_500_000, dp: 3_500_000, tenor: 24 }, false);
   assert.equal(sim.data.monthly, 747_992);
-  const loans = await call("GET", "/api/loans");
-  assert.equal(loans.data.loans.length, 1);
-  assert.equal(loans.data.loans[0].paidCount, 3);
-  const orders = await call("GET", "/api/paylater/orders");
-  assert.equal(orders.data.orders.length, 1);
-  const bills = await call("GET", "/api/bills");
-  assert.ok(bills.data.bills.length > 0);
-  assert.ok(bills.data.bills.some((b) => b.type === "paylater"));
+  assert.equal((await call("GET", "/api/loans")).data.loans.length, 0);
+  assert.equal((await call("GET", "/api/paylater/orders")).data.orders.length, 0);
+  assert.equal((await call("GET", "/api/bills")).data.bills.length, 0);
+  const blockedLoan = await call("POST", "/api/loans/apply",
+    { kind: "tunai", item: "Tunai", price: 2_000_000, dp: 0, tenor: 6, income: 9_000_000, job: "Karyawan" });
+  assert.equal(blockedLoan.status, 403);
+  const blockedPl = await call("POST", "/api/paylater/checkout",
+    { items: [{ name: "Sepatu", price: 600_000 }], tenor: 1 });
+  assert.equal(blockedPl.status, 403);
+  const low = await call("POST", "/api/profile/apply",
+    { name: "Budi Demo", job: "Freelancer", income: 1_500_000, city: "Bekasi" });
+  assert.equal(low.status, 422);
+  assert.equal(low.data.profile.status, "rejected");
+  assert.deepEqual(low.data.limits, { loans: 0, paylater: 0 });
+  const prof = await call("POST", "/api/profile/apply",
+    { name: "Budi Demo", job: "Karyawan swasta", income: 7_000_000, city: "Bekasi" });
+  assert.equal(prof.status, 201);
+  assert.equal(prof.data.profile.status, "approved");
+  assert.deepEqual(prof.data.limits, { loans: 35_000_000, paylater: 7_000_000 });
   const cs = await call("GET", "/api/credit-score");
   assert.ok(cs.data.score >= 300 && cs.data.score <= 850);
 });
@@ -70,15 +83,21 @@ test("apply: reject by DTI, approve creates loan + disbursement", async () => {
 });
 
 test("pay installment: atomic debit; insufficient balance -> 402, no change", async () => {
-  const loans = await call("GET", "/api/loans");
-  const motor = loans.data.loans.find((l) => l.kind === "motor");
+  const created = await call("POST", "/api/loans/apply",
+    { kind: "motor", item: "Motor Matic 110cc", price: 18_500_000, dp: 3_500_000, tenor: 24,
+      income: 20_000_000, job: "Karyawan swasta" });
+  assert.equal(created.status, 201);
+  const motor = created.data.loan;
+  // top up bank balance for payments (no seeded balance anymore)
+  const { store } = require("../server");
+  store.db.prepare("UPDATE users SET bank_balance=5000000").run();
   const before = (await call("GET", "/api/me")).data.user.bankBalance;
   const pay = await call("POST", `/api/loans/${motor.id}/pay`, {});
   assert.equal(pay.status, 200);
   assert.equal(pay.data.bankBalance, before - pay.data.paid.amount);
   // drain via a big approved cash-out is complex; instead force insufficiency
   // by settling a loan whose quote exceeds the remaining balance
-  const laptop = loans.data.loans.find((l) => l.kind === "elektronik");
+  const laptop = (await call("GET", "/api/loans")).data.loans.find((l) => l.kind === "elektronik");
   const quote = await call("POST", `/api/loans/${laptop.id}/settle`, { quoteOnly: true });
   assert.ok(quote.data.quote.total > 0);
   assert.equal(quote.data.paid, false);
@@ -94,8 +113,8 @@ test("pay installment: atomic debit; insufficient balance -> 402, no change", as
 
 test("paylater: limit enforced, 1-month 0% checkout, pay installment", async () => {
   const limit = await call("GET", "/api/paylater/limit");
-  assert.equal(limit.data.limit, 10_000_000);
-  assert.ok(limit.data.used > 0 && limit.data.available < limit.data.limit);
+  assert.equal(limit.data.limit, 7_000_000);
+  assert.equal(limit.data.available, limit.data.limit - limit.data.used);
   const over = await call("POST", "/api/paylater/checkout",
     { items: [{ name: "TV", price: 20_000_000 }], tenor: 6 });
   assert.equal(over.status, 402);
@@ -130,5 +149,5 @@ test("settle early: quote then pay marks loan lunas", async () => {
   const again = await call("POST", `/api/loans/${loanId}/pay`, {});
   assert.equal(again.status, 409);
   const notif = await call("GET", "/api/notifications");
-  assert.ok(notif.data.notifications.length >= 3);
+  assert.ok(notif.data.notifications.length >= 2);
 });

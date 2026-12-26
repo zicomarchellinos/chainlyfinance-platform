@@ -50,7 +50,14 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, F.simulateLoan(await body(req)));
 
     const uid = auth(req); // everything below needs login
-    if (p === "/api/me" && m === "GET") return json(res, 200, { user: store.getUser(uid) });
+    if (p === "/api/me" && m === "GET")
+      return json(res, 200, { user: store.getUser(uid), profile: store.getProfile(uid) });
+    if (p === "/api/profile" && m === "GET")
+      return json(res, 200, { profile: store.getProfile(uid) });
+    if (p === "/api/profile/apply" && m === "POST") {
+      const r = store.applyProfile(uid, await body(req));
+      return json(res, r.approved ? 201 : 422, r);
+    }
     if (p === "/api/loans" && m === "GET") return json(res, 200, { loans: store.listLoans(uid) });
     if (p === "/api/loans/apply" && m === "POST") {
       const r = store.applyLoan(uid, await body(req));
